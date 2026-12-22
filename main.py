@@ -1,12 +1,16 @@
+import base64
 import os
 import re
 import sys
 import logging
 import hashlib
+from urllib.parse import quote
 
 from openai import APIError, OpenAI
 import pandas as pd
+import requests
 import streamlit as st
+from dotenv import load_dotenv
 from google.api_core.exceptions import ResourceExhausted
 from utils import init_session_state, widget_control
 from sqlalchemy import create_engine, inspect
@@ -30,6 +34,8 @@ if process_dir not in sys.path:
 from process.rag_process import Text2SQL
 
 logger = logging.getLogger(__name__)
+
+load_dotenv()
 
 
 DEMO_DATA = (
@@ -548,7 +554,7 @@ def get_explanation(text2sql, query):
     return None
 
 
-def transcribe_voice(audio_file):
+def transcribe_voice(audio_file, model_info):
     """Convert a Streamlit microphone recording into a text question."""
     if audio_file is None:
         return ""
@@ -562,24 +568,54 @@ def transcribe_voice(audio_file):
     if st.session_state.get("voice_audio_hash") == audio_hash:
         return st.session_state.get("voice_transcript", "")
 
-    api_key = os.getenv("OPENAI_API_KEY")
+    api_key = model_info["api_key"]
+    if model_info["model_type"] == "Gemini" and not api_key:
+        api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    elif model_info["model_type"] == "GPT" and not api_key:
+        api_key = os.getenv("OPENAI_API_KEY")
+
     if not api_key:
-        st.error(
-            "OPENAI_API_KEY is not configured. Add your OpenAI API key to "
-            "the project's environment/.env file and restart Streamlit."
-        )
+        if model_info["model_type"] == "Gemini":
+            st.error("Enter your Gemini API key in Model Settings to use voice input.")
+        else:
+            st.error(
+                "Enter an OpenAI API key in Model Settings or set "
+                "OPENAI_API_KEY in the project .env file."
+            )
         return ""
 
     try:
-        client = OpenAI(api_key=api_key)
-
         with st.spinner("🎤 Converting your voice to text..."):
-            transcription = client.audio.transcriptions.create(
-                model="gpt-4o-mini-transcribe",
-                file=("voice.wav", audio_bytes, "audio/wav"),
-            )
-
-        transcript = (transcription.text or "").strip()
+            if model_info["model_type"] == "Gemini":
+                model_name = quote(model_info["model_name"], safe="-_.")
+                response = requests.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
+                    headers={"x-goog-api-key": api_key},
+                    json={
+                        "contents": [{
+                            "parts": [
+                                {"text": "Transcribe the speech in this audio. Return only the spoken words."},
+                                {
+                                    "inline_data": {
+                                        "mime_type": "audio/wav",
+                                        "data": base64.b64encode(audio_bytes).decode("ascii"),
+                                    }
+                                },
+                            ]
+                        }]
+                    },
+                    timeout=60,
+                )
+                response.raise_for_status()
+                response_data = response.json()
+                transcript = response_data["candidates"][0]["content"]["parts"][0]["text"].strip()
+            else:
+                client = OpenAI(api_key=api_key)
+                transcription = client.audio.transcriptions.create(
+                    model="gpt-4o-mini-transcribe",
+                    file=("voice.wav", audio_bytes, "audio/wav"),
+                )
+                transcript = (transcription.text or "").strip()
 
         st.session_state["voice_audio_hash"] = audio_hash
         st.session_state["voice_transcript"] = transcript
@@ -588,6 +624,30 @@ def transcribe_voice(audio_file):
 
     except APIError as error:
         st.error(f"Voice transcription failed: {error}")
+        return ""
+    except requests.HTTPError as error:
+        response = error.response
+        detail = response.text if response is not None else str(error)
+        if response is not None:
+            try:
+                error_data = response.json().get("error", {})
+                if isinstance(error_data, dict):
+                    detail = error_data.get("message", detail)
+            except ValueError:
+                pass
+            logger.error("Gemini voice transcription failed (%s): %s", response.status_code, detail)
+            st.error(f"Gemini voice transcription failed ({response.status_code}): {detail}")
+        else:
+            logger.exception("Gemini voice transcription failed")
+            st.error(f"Gemini voice transcription failed: {detail}")
+        return ""
+    except requests.RequestException as error:
+        logger.exception("Gemini voice transcription failed")
+        st.error(f"Gemini voice transcription failed: {error}")
+        return ""
+    except (KeyError, IndexError, TypeError, ValueError) as error:
+        logger.exception("Voice transcription returned an invalid response")
+        st.error(f"Voice transcription returned an invalid response: {error}")
         return ""
     except Exception:
         logger.exception("Voice transcription failed")
@@ -846,7 +906,7 @@ with right_col:
         )
 
         if voice_audio is not None:
-            voice_text = transcribe_voice(voice_audio)
+            voice_text = transcribe_voice(voice_audio, model_info)
             if voice_text:
                 st.session_state["ask_question"] = voice_text
                 st.success("Voice converted to text.")
