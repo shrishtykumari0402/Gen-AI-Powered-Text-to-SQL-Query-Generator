@@ -588,24 +588,38 @@ def transcribe_voice(audio_file, model_info):
         with st.spinner("🎤 Converting your voice to text..."):
             if model_info["model_type"] == "Gemini":
                 model_name = quote(model_info["model_name"], safe="-_.")
-                response = requests.post(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
-                    headers={"x-goog-api-key": api_key},
-                    json={
-                        "contents": [{
-                            "parts": [
-                                {"text": "Transcribe the speech in this audio. Return only the spoken words."},
-                                {
-                                    "inline_data": {
-                                        "mime_type": "audio/wav",
-                                        "data": base64.b64encode(audio_bytes).decode("ascii"),
-                                    }
-                                },
-                            ]
-                        }]
-                    },
-                    timeout=60,
-                )
+                for attempt in range(2):
+                    try:
+                        response = requests.post(
+                            f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
+                            headers={"x-goog-api-key": api_key},
+                            json={
+                                "contents": [{
+                                    "parts": [
+                                        {
+                                            "text": (
+                                                "Transcribe the speech in this audio. "
+                                                "Return only the spoken words."
+                                            )
+                                        },
+                                        {
+                                            "inline_data": {
+                                                "mime_type": "audio/wav",
+                                                "data": base64.b64encode(audio_bytes).decode("ascii"),
+                                            }
+                                        },
+                                    ]
+                                }]
+                            },
+                            timeout=(10, 180),
+                        )
+                        break
+                    except requests.Timeout:
+                        if attempt == 1:
+                            raise
+                        logger.warning(
+                            "Gemini voice transcription timed out; retrying once."
+                        )
                 response.raise_for_status()
                 response_data = response.json()
                 transcript = response_data["candidates"][0]["content"]["parts"][0]["text"].strip()
